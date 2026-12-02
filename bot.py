@@ -36,7 +36,7 @@ from nft_parser import collect_owners, filter_items, parse_items
 from paging import next_page, page_slice
 from pipeline import recover_results as recover_session_results, unseen_items
 from sessions import SessionStore, UserSession, stored_is_newer
-from transfer import merge_results, split_results
+from transfer import merge_results, split_results, transfer_texts
 from users import UserDirectory
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -577,10 +577,7 @@ async def cmd_transfer(message: Message) -> None:
     # Каждому переданному NFT достаётся тот текст, который был у отправителя:
     # своё /msg получателя на чужой список не распространяется.
     sender_message = MESSAGES.get(sender_id)
-    transfer_texts = {
-        item.key: session.message_overrides.get(item.key, sender_message)
-        for item in remaining
-    }
+    texts = transfer_texts(remaining, session.message_overrides, sender_message)
 
     recipient = await get_session(target_id)
     old_results = list(recipient.results)
@@ -611,7 +608,7 @@ async def cmd_transfer(message: Message) -> None:
     recipient.results = merged
     recipient.page = first_index // PER_PAGE
     for item in added:
-        recipient.message_overrides[item.key] = transfer_texts[item.key]
+        recipient.message_overrides[item.key] = texts[item.key]
         # Эти владельцы уже в ЧС (их добавил отправитель). Помечаем их как
         # «своих», чтобы восстановление выдачи получателя их не выкинуло.
         if item.owner:

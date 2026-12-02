@@ -19,6 +19,22 @@ def split_results(
     return list(results[:start]), list(results[start:])
 
 
+def transfer_texts(
+    items: list[NftItem],
+    overrides: dict[str, str],
+    sender_message: str | None,
+) -> dict[str, str]:
+    """Тексты для переданных NFT: что было у отправителя, включая «без текста».
+
+    Пустая строка — важный маркер: у получателя своё /msg, но к переданным
+    предметам оно применяться не должно. `None` превращаем в `""`, чтобы
+    JSON-сериализация не сделала из него строку «None».
+    """
+    return {
+        item.key: overrides.get(item.key, sender_message) or "" for item in items
+    }
+
+
 def merge_results(
     existing: list[NftItem], incoming: list[NftItem]
 ) -> tuple[list[NftItem], list[NftItem], int]:

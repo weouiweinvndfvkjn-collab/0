@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from nft_parser import NftItem
-from transfer import merge_results, split_results
+from transfer import merge_results, split_results, transfer_texts
 
 
 def make_items(count: int) -> list[NftItem]:
@@ -45,6 +45,25 @@ class SplitResultsTest(unittest.TestCase):
         kept, remaining = split_results(make_items(25), -1, 10)
         self.assertEqual(kept, [])
         self.assertEqual(len(remaining), 25)
+
+
+class TransferTextsTest(unittest.TestCase):
+    def test_sender_default_goes_to_all_transferred(self):
+        items = make_items(3)
+        texts = transfer_texts(items, {}, "Привет")
+        self.assertEqual([texts[item.key] for item in items], ["Привет"] * 3)
+
+    def test_item_override_wins(self):
+        items = make_items(2)
+        texts = transfer_texts(items, {items[0].key: "Своё"}, "Общее")
+        self.assertEqual(texts[items[0].key], "Своё")
+        self.assertEqual(texts[items[1].key], "Общее")
+
+    def test_no_message_is_empty_string_not_none(self):
+        items = make_items(2)
+        texts = transfer_texts(items, {}, None)
+        self.assertEqual(texts[items[0].key], "")
+        self.assertIsInstance(texts[items[0].key], str)
 
 
 class MergeResultsTest(unittest.TestCase):
