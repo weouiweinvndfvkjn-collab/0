@@ -572,6 +572,9 @@ async def cmd_transfer(message: Message) -> None:
     last_page = (total - 1) // PER_PAGE + 1
 
     session.results = kept
+    # Переданные предметы больше не нужны отправителю.
+    for item in remaining:
+        session.items.pop(item.key, None)
     if session.results:
         sender_text, sender_keyboard = results_view(session)
     else:
