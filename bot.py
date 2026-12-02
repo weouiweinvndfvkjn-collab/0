@@ -125,7 +125,11 @@ async def get_session(user_id: int, refresh: bool = True) -> UserSession:
 
 
 async def save_session(session: UserSession) -> None:
-    await SESSIONS_STORE.save(session)
+    try:
+        await SESSIONS_STORE.save(session)
+    except OSError as exc:
+        # Диск может быть переполнен на хостинге — не роняем из-за этого бота.
+        logger.warning("Не удалось сохранить сессию: %s", exc)
 
 
 # --------------------------------------------------------------------------- #
@@ -159,7 +163,10 @@ class DirectoryMiddleware(BaseMiddleware):
             if self.directory.remember(
                 user.id, user.username, getattr(user, "full_name", "") or ""
             ):
-                await self.directory.save()
+                try:
+                    await self.directory.save()
+                except OSError as exc:
+                    logger.warning("Не удалось сохранить справочник: %s", exc)
         return await handler(event, data)
 
 
@@ -925,7 +932,10 @@ async def on_all(callback: CallbackQuery) -> None:
 @router.callback_query(F.data == "reset")
 async def on_reset(callback: CallbackQuery) -> None:
     SESSIONS.pop(callback.from_user.id, None)
-    await SESSIONS_STORE.delete(callback.from_user.id)
+    try:
+        await SESSIONS_STORE.delete(callback.from_user.id)
+    except OSError as exc:
+        logger.warning("Не удалось удалить сессию: %s", exc)
     try:
         await callback.message.edit_text(
             "🗑 Сброшено. Кидай новые страницы.", reply_markup=None
