@@ -49,7 +49,7 @@ if not BLACKLIST_PATH.is_absolute():
     BLACKLIST_PATH = BASE_DIR / BLACKLIST_PATH
 
 MESSAGE_PATH = BASE_DIR / "data" / "messages.json"
-MESSAGES = MessageStore(MESSAGE_PATH, legacy_path=BASE_DIR / "data" / "message.txt")
+MESSAGES = MessageStore(MESSAGE_PATH)
 
 # --- GitHub: зеркало чёрного списка ---
 GITHUB_REPO = os.getenv("GITHUB_REPO", "").strip()
@@ -63,7 +63,7 @@ except ValueError:
 
 PER_PAGE = 10          # строк на одной странице выдачи
 CHUNK_LIMIT = 3500     # запас под лимит Telegram в 4096 символов
-VERSION = "1.9"        # показывается в /stats — так видно, что запущена новая версия
+VERSION = "2.0"        # показывается в /stats — так видно, что запущена новая версия
 
 logging.basicConfig(
     level=logging.INFO,
@@ -307,9 +307,8 @@ async def cmd_msg(message: Message) -> None:
 
     if not raw:
         if current:
-            source = " (общее, пока не задал своё)" if MESSAGES.is_default(user_id) else ""
             await message.answer(
-                f"💬 Твоё сообщение{source}:\n"
+                "💬 Твоё сообщение:\n"
                 f"<blockquote>{html.escape(current)}</blockquote>\n\n"
                 "Изменить: <code>/msg Новый текст</code>\n"
                 "Очистить: <code>/msg сброс</code>",
@@ -317,8 +316,8 @@ async def cmd_msg(message: Message) -> None:
             )
         else:
             await message.answer(
-                "💬 Сообщение пока не задано — у тебя оно своё, "
-                "у других пользователей бота своё.\n"
+                "💬 У тебя сообщение не задано. Оно своё у каждого "
+                "пользователя бота.\n"
                 "Задай его так:\n"
                 "<code>/msg Привет! Хочу купить ваш NFT</code>",
                 parse_mode="HTML",

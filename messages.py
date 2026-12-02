@@ -7,16 +7,15 @@ import json
 import os
 from pathlib import Path
 
-# Ключ для старого общего сообщения из data/message.txt.
-DEFAULT_USER_ID = 0
+# Старый общий ключ из data/message.txt — больше не используется.
+_LEGACY_USER_ID = 0
 
 
 class MessageStore:
     """Хранит текст сообщения отдельно для каждого Telegram-пользователя."""
 
-    def __init__(self, path: Path, legacy_path: Path | None = None) -> None:
+    def __init__(self, path: Path) -> None:
         self.path = path
-        self.legacy_path = legacy_path
         self._data: dict[int, str] = {}
         self._lock = asyncio.Lock()
         self.load()
@@ -33,38 +32,24 @@ class MessageStore:
                     user_id = int(key)
                 except (TypeError, ValueError):
                     continue
+                if user_id == _LEGACY_USER_ID:
+                    # Раньше здесь лежало общее сообщение — его видели все.
+                    # Теперь не показываем его никому.
+                    continue
                 if isinstance(value, str):
                     data[user_id] = value.strip()
-
-        # Первый запуск новой версии: старое общее сообщение становится
-        # текстом по умолчанию, пока пользователь не задаст своё.
-        if not data and self.legacy_path is not None:
-            try:
-                legacy = self.legacy_path.read_text(encoding="utf-8").strip()
-            except OSError:
-                legacy = ""
-            if legacy:
-                data[DEFAULT_USER_ID] = legacy
 
         self._data = data
         return len(data)
 
     def get(self, user_id: int) -> str:
-        """Своё сообщение пользователя или общее по умолчанию."""
-        if user_id in self._data:
-            return self._data[user_id]
-        return self._data.get(DEFAULT_USER_ID, "")
-
-    def is_default(self, user_id: int) -> bool:
-        """True, если показано общее сообщение, а не личное."""
-        return user_id not in self._data and DEFAULT_USER_ID in self._data
+        """Только сообщение этого пользователя. Чужого здесь нет."""
+        return self._data.get(user_id, "")
 
     def set(self, user_id: int, text: str) -> None:
         self._data[user_id] = (text or "").strip()
 
     def clear(self, user_id: int) -> None:
-        # Пустая строка важна: она означает «своё сообщение очищено»,
-        # а не «возвращаемся к общему».
         self._data[user_id] = ""
 
     async def save(self) -> None:
