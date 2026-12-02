@@ -335,8 +335,12 @@ async def prepare_results(session: UserSession) -> tuple[str, InlineKeyboardMark
     new_results, new_stats = filter_items(candidates, blacklist)
 
     if candidates:
-        session.stats = new_stats
-        session.new_added = 0
+        if session.stats is None:
+            session.stats = new_stats
+        else:
+            # Счётчики копим за весь поиск, а не за последнюю пачку страниц.
+            for name, value in vars(new_stats).items():
+                setattr(session.stats, name, getattr(session.stats, name) + value)
         session.push_failed = False
 
     if new_results:
@@ -353,7 +357,7 @@ async def prepare_results(session: UserSession) -> tuple[str, InlineKeyboardMark
                     session.push_failed = not await sync.push()
             else:
                 added, _ = await blacklist.add(owners)
-            session.new_added = len(added)
+            session.new_added += len(added)
 
     if not session.results:
         text, keyboard = empty_results_view(session)
