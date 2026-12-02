@@ -104,7 +104,7 @@ copy .env.example .env
 
 Файл: `data/blacklist.txt` — по одному username на строку, `@` не нужен,
 регистр не важен. При создании проекта туда уже импортирован
-`C:\bots\n\blacklist.txt` (9441 уникальный ник). **Оригинальный файл не
+`C:\bots\n\blacklist.txt` (около 9700 ников). **Оригинальный файл не
 изменяется** — бот ведёт свою копию.
 
 Управление прямо в боте:
@@ -143,7 +143,7 @@ copy .env.example .env
 и отправить (подставь свой ник):
 
 ```bat
-cd "C:\Users\Choicee\Documents\Проект по умолчанию\tgbot"
+cd "C:\Users\Choicee\Documents\Проект по умолчанию\tgbot\0"
 git remote add origin https://github.com/ТВОЙ_НИК/tgbot.git
 git push -u origin main
 ```
@@ -200,7 +200,7 @@ SYNC_PULL_SECONDS=300
 Когда что-то поменяли в проекте:
 
 ```bat
-cd "C:\Users\Choicee\Documents\Проект по умолчанию\tgbot"
+cd "C:\Users\Choicee\Documents\Проект по умолчанию\tgbot\0"
 git add -A
 git commit -m "что поменял"
 git push
@@ -286,6 +286,6 @@ tgbot/
 устарел» — значит, поиск был сброшен кнопкой «🆕 Новый поиск» или запущено
 два бота с одним `BOT_TOKEN` (Telegram отдаёт обновления только одному).
 
-> ⚠️ Репозиторий публичный — файл `data/blacklist.txt` (9441 ник) будет виден
+> ⚠️ Репозиторий публичный — файл `data/blacklist.txt` (около 9700 ников) будет виден
 > всем. Если передумаешь, репозиторий можно сделать приватным, а файл убрать
 > из истории — скажи, помогу.
