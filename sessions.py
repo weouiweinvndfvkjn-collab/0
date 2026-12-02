@@ -33,6 +33,17 @@ class UserSession:
     page: int = 0
     new_added: int = 0
     push_failed: bool = False
+    # Текст сообщения для конкретных NFT. Нужен после /transfer: получатель
+    # должен открывать чат с текстом отправителя, а не своим.
+    message_overrides: dict[str, str] = field(default_factory=dict)
+    # Владельцы, которых бот сам добавил в ЧС после «Готово». Нужны, чтобы
+    # восстановить потерянную выдачу: при повторной фильтрации эти ники уже
+    # лежат в ЧС и без исключения выкинули бы весь список.
+    added_owners: set[str] = field(default_factory=set)
+    # Время последнего сохранения. Защищает от того, чтобы устаревшая копия
+    # с диска затёрла более свежую сессию в памяти (например, если запись
+    # на диск не удалась из-за переполнения).
+    updated_at: float = 0.0
     # Куда отредактировать выдачу после /transfer. Живёт только в памяти,
     # но id сообщения сохраняем — он нужен после перезапуска.
     results_chat_id: int | None = None
@@ -42,10 +53,17 @@ class UserSession:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
+def stored_is_newer(stored: UserSession, current: UserSession) -> bool:
+    """Стоит ли заменить сессию в памяти копией с диска.
+
+    Если запись на диск сорвалась, в памяти остаётся более свежий `updated_at`,
+    и старая копия не должна затирать актуальную выдачу.
+    """
+    return float(stored.updated_at) > float(current.updated_at)
+
+
 def _item_to_dict(item: NftItem) -> dict[str, Any]:
     return asdict(item)
-
-
 def _item_from_dict(raw: object) -> NftItem | None:
     if not isinstance(raw, dict):
         return None
@@ -81,6 +99,11 @@ def _session_to_record(session: UserSession) -> dict[str, Any]:
         "page": int(session.page),
         "new_added": int(session.new_added),
         "push_failed": bool(session.push_failed),
+        "message_overrides": {
+            str(key): str(value) for key, value in session.message_overrides.items()
+        },
+        "added_owners": sorted(session.added_owners),
+        "updated_at": float(session.updated_at),
         "results_chat_id": session.results_chat_id,
         "results_message_id": session.results_message_id,
     }
@@ -105,6 +128,19 @@ def _session_from_record(user_id: int, record: dict[str, Any]) -> UserSession:
 
     chat_id = record.get("results_chat_id")
     message_id = record.get("results_message_id")
+
+    overrides: dict[str, str] = {}
+    raw_overrides = record.get("message_overrides")
+    if isinstance(raw_overrides, dict):
+        for key, value in raw_overrides.items():
+            if isinstance(value, str):
+                overrides[str(key)] = value
+
+    added_owners: set[str] = set()
+    raw_owners = record.get("added_owners")
+    if isinstance(raw_owners, list):
+        added_owners = {str(name).casefold() for name in raw_owners if name}
+
     return UserSession(
         user_id=user_id,
         items=items,
@@ -115,6 +151,9 @@ def _session_from_record(user_id: int, record: dict[str, Any]) -> UserSession:
         page=int(record.get("page", 0) or 0),
         new_added=int(record.get("new_added", 0) or 0),
         push_failed=bool(record.get("push_failed", False)),
+        message_overrides=overrides,
+        added_owners=added_owners,
+        updated_at=float(record.get("updated_at", 0.0) or 0.0),
         results_chat_id=int(chat_id) if isinstance(chat_id, int) else None,
         results_message_id=int(message_id) if isinstance(message_id, int) else None,
     )

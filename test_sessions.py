@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from nft_parser import FilterStats, NftItem
-from sessions import SessionStore, UserSession
+from sessions import SessionStore, UserSession, stored_is_newer
 
 
 def make_item(number: str, owner: str | None = "user") -> NftItem:
@@ -107,6 +107,48 @@ class SessionStoreTest(unittest.IsolatedAsyncioTestCase):
         loaded = await SessionStore(self.path).load(1)
         assert loaded is not None
         self.assertEqual(loaded.results, [])
+
+    async def test_added_owners_and_timestamp_roundtrip(self):
+        store = SessionStore(self.path)
+        session = UserSession(
+            user_id=1,
+            results=[make_item("1")],
+            added_owners={"vasya", "petya"},
+            updated_at=1234.5,
+        )
+        await store.save(session)
+
+        loaded = await SessionStore(self.path).load(1)
+        assert loaded is not None
+        self.assertEqual(loaded.added_owners, {"vasya", "petya"})
+        self.assertEqual(loaded.updated_at, 1234.5)
+
+    async def test_old_record_without_timestamp_loads(self):
+        self.path.write_text(
+            '{"users": {"1": {"results": [], "items": {}}}}', encoding="utf-8"
+        )
+        loaded = await SessionStore(self.path).load(1)
+        assert loaded is not None
+        self.assertEqual(loaded.updated_at, 0.0)
+        self.assertEqual(loaded.added_owners, set())
+
+
+class StoredIsNewerTest(unittest.TestCase):
+    def test_newer_disk_copy_wins(self):
+        self.assertTrue(
+            stored_is_newer(UserSession(updated_at=2.0), UserSession(updated_at=1.0))
+        )
+
+    def test_older_disk_copy_does_not_clobber_memory(self):
+        # Запись на диск не удалась: в памяти штамп свежее.
+        self.assertFalse(
+            stored_is_newer(UserSession(updated_at=1.0), UserSession(updated_at=2.0))
+        )
+
+    def test_equal_up_to_date(self):
+        self.assertFalse(
+            stored_is_newer(UserSession(updated_at=3.0), UserSession(updated_at=3.0))
+        )
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@ import logging
 import math
 import os
 import re
+import time
+import uuid
 from pathlib import Path
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
@@ -32,8 +34,8 @@ from links import MAX_MESSAGE_LEN, build_chat_url
 from messages import MessageStore
 from nft_parser import collect_owners, filter_items, parse_items
 from paging import next_page, page_slice
-from pipeline import unseen_items
-from sessions import SessionStore, UserSession
+from pipeline import recover_results as recover_session_results, unseen_items
+from sessions import SessionStore, UserSession, stored_is_newer
 from transfer import merge_results, split_results
 from users import UserDirectory
 
@@ -73,7 +75,12 @@ except ValueError:
 
 PER_PAGE = 10          # строк на одной странице выдачи
 CHUNK_LIMIT = 3500     # запас под лимит Telegram в 4096 символов
-VERSION = "2.1"        # показывается в /stats — так видно, что запущена новая версия
+VERSION = "2.2"        # показывается в /stats — так видно, что запущена новая версия
+# Уникальный номер запущенного процесса. Если в /stats он меняется между
+# сообщениями — значит, с одним BOT_TOKEN работают два бота и мешают друг другу.
+INSTANCE_ID = uuid.uuid4().hex[:6]
+STARTED_AT = time.time()
+LAST_SAVE_ERROR = ""
 
 logging.basicConfig(
     level=logging.INFO,
@@ -102,7 +109,8 @@ async def get_session(user_id: int, refresh: bool = True) -> UserSession:
     """Берёт сессию из памяти, подтягивая актуальные данные с диска.
 
     Диск — источник правды: так переживаем перезапуск и подхватываем
-    страницу, если обновление обработал другой процесс.
+    страницу, если обновление обработал другой процесс. Но если диск
+    отстал от памяти (запись не удалась), более свежую копию не затираем.
     """
     session = SESSIONS.get(user_id)
     if session is None:
@@ -110,7 +118,7 @@ async def get_session(user_id: int, refresh: bool = True) -> UserSession:
 
     if refresh:
         stored = await SESSIONS_STORE.load(user_id)
-        if stored is not None:
+        if stored is not None and stored_is_newer(stored, session):
             session.items = stored.items
             session.pages = stored.pages
             session.duplicates = stored.duplicates
@@ -119,17 +127,59 @@ async def get_session(user_id: int, refresh: bool = True) -> UserSession:
             session.page = stored.page
             session.new_added = stored.new_added
             session.push_failed = stored.push_failed
+            session.message_overrides = stored.message_overrides
+            session.added_owners = stored.added_owners
+            session.updated_at = stored.updated_at
             session.results_chat_id = stored.results_chat_id
             session.results_message_id = stored.results_message_id
     return session
 
 
 async def save_session(session: UserSession) -> None:
+    global LAST_SAVE_ERROR
+    # Время пишем до сохранения: если запись сорвётся, в памяти останется
+    # более новый штамп, и диск не перезапишет актуальные данные.
+    session.updated_at = time.time()
     try:
         await SESSIONS_STORE.save(session)
+        LAST_SAVE_ERROR = ""
     except OSError as exc:
         # Диск может быть переполнен на хостинге — не роняем из-за этого бота.
+        LAST_SAVE_ERROR = str(exc)
         logger.warning("Не удалось сохранить сессию: %s", exc)
+
+
+def recover_results(session: UserSession) -> bool:
+    """Пересобирает выдачу из накопленных NFT, если она потерялась.
+
+    Спасает от «Список устарел», когда сессия на диске оказалась старше
+    или запись не успела сохраниться, а сами страницы ещё на месте.
+    """
+    recovered = recover_session_results(
+        session.items, session.results, blacklist, session.added_owners
+    )
+    if recovered is None:
+        return bool(session.results)
+
+    session.results, session.stats = recovered
+    session.page = 0
+    logger.info(
+        "Восстановил выдачу пользователя %s: %d NFT",
+        session.user_id,
+        len(session.results),
+    )
+    return True
+
+
+def stale_list_text(session: UserSession) -> str:
+    """Текст алерта, по которому видно, какой именно процесс отвечает."""
+    detail = (
+        f"v{VERSION} · инстанс {INSTANCE_ID} · PID {os.getpid()}\n"
+        f"В сессии: {len(session.results)} в выдаче, {len(session.items)} всего."
+    )
+    if LAST_SAVE_ERROR:
+        detail += f"\n⚠️ Запись сессии: {LAST_SAVE_ERROR[:80]}"
+    return "Список устарел, нажми «Готово» заново.\n" + detail
 
 
 # --------------------------------------------------------------------------- #
@@ -254,10 +304,11 @@ def results_view(session: UserSession) -> tuple[str, InlineKeyboardMarkup]:
     lines.extend(html.escape(item.display) for item in chunk)
 
     rows: list[list[InlineKeyboardButton]] = []
-    message_text = MESSAGES.get(session.user_id)
+    default_message = MESSAGES.get(session.user_id)
     for item in chunk:
         if not item.owner:
             continue
+        message_text = session.message_overrides.get(item.key, default_message)
         label = f"✉️ @{item.owner}" if message_text else f"👤 @{item.owner}"
         rows.append(
             [
@@ -365,6 +416,7 @@ async def prepare_results(session: UserSession) -> tuple[str, InlineKeyboardMark
             else:
                 added, _ = await blacklist.add(owners)
             session.new_added += len(added)
+            session.added_owners.update(name.casefold() for name in added)
 
     if not session.results:
         text, keyboard = empty_results_view(session)
@@ -481,7 +533,7 @@ async def cmd_transfer(message: Message) -> None:
         return
 
     session = await get_session(sender_id)
-    if not session.results:
+    if not session.results and not recover_results(session):
         await message.answer(
             "Сначала получи список: отправь страницы и нажми «✅ Готово» "
             "(или /done)."
@@ -522,9 +574,33 @@ async def cmd_transfer(message: Message) -> None:
         await message.answer("На этой странице уже нет NFT для передачи.")
         return
 
+    # Каждому переданному NFT достаётся тот текст, который был у отправителя:
+    # своё /msg получателя на чужой список не распространяется.
+    sender_message = MESSAGES.get(sender_id)
+    transfer_texts = {
+        item.key: session.message_overrides.get(item.key, sender_message)
+        for item in remaining
+    }
+
     recipient = await get_session(target_id)
     old_results = list(recipient.results)
     old_page = recipient.page
+    old_overrides = dict(recipient.message_overrides)
+    old_added_owners = set(recipient.added_owners)
+    old_stats = recipient.stats
+    old_new_added = recipient.new_added
+    old_push_failed = recipient.push_failed
+
+    def rollback() -> None:
+        """Возвращает получателя в исходное состояние, если отправка сорвалась."""
+        recipient.results = old_results
+        recipient.page = old_page
+        recipient.message_overrides = old_overrides
+        recipient.added_owners = old_added_owners
+        recipient.stats = old_stats
+        recipient.new_added = old_new_added
+        recipient.push_failed = old_push_failed
+
     merged, added, first_index = merge_results(old_results, remaining)
     if not added:
         await message.answer(
@@ -534,6 +610,12 @@ async def cmd_transfer(message: Message) -> None:
 
     recipient.results = merged
     recipient.page = first_index // PER_PAGE
+    for item in added:
+        recipient.message_overrides[item.key] = transfer_texts[item.key]
+        # Эти владельцы уже в ЧС (их добавил отправитель). Помечаем их как
+        # «своих», чтобы восстановление выдачи получателя их не выкинуло.
+        if item.owner:
+            recipient.added_owners.add(item.owner.casefold())
     if not old_results:
         recipient.stats = None
         recipient.new_added = 0
@@ -548,8 +630,7 @@ async def cmd_transfer(message: Message) -> None:
             parse_mode="HTML",
         )
     except TelegramForbiddenError:
-        recipient.results = old_results
-        recipient.page = old_page
+        rollback()
         await message.answer(
             f"Не смог написать @{html.escape(target_name)}: "
             "он ещё не запускал бота.\n"
@@ -557,8 +638,7 @@ async def cmd_transfer(message: Message) -> None:
         )
         return
     except TelegramBadRequest as exc:
-        recipient.results = old_results
-        recipient.page = old_page
+        rollback()
         logger.warning("Не удалось передать список: %s", exc)
         await message.answer("Не получилось отправить список получателю. Попробуй ещё раз.")
         return
@@ -575,6 +655,7 @@ async def cmd_transfer(message: Message) -> None:
     # Переданные предметы больше не нужны отправителю.
     for item in remaining:
         session.items.pop(item.key, None)
+        session.message_overrides.pop(item.key, None)
     if session.results:
         sender_text, sender_keyboard = results_view(session)
     else:
@@ -776,13 +857,27 @@ async def cmd_pull(message: Message) -> None:
 @router.message(Command("stats"))
 async def cmd_stats(message: Message) -> None:
     session = await get_session(message.from_user.id)
+    try:
+        size = SESSION_PATH.stat().st_size
+        saved = time.strftime("%H:%M:%S", time.localtime(SESSION_PATH.stat().st_mtime))
+        storage = f"{size} Б, {saved}"
+    except OSError:
+        storage = "файла нет"
+    save_state = "✅ ok"
+    if LAST_SAVE_ERROR:
+        save_state = f"⚠️ {html.escape(LAST_SAVE_ERROR[:120])}"
     await message.answer(
         f"🚫 ЧС: <b>{len(blacklist)}</b>\n"
         f"📄 Файл: <code>{html.escape(str(BLACKLIST_PATH))}</code>\n"
         f"☁️ GitHub: <code>{html.escape(sync.status())}</code>\n"
-        f"🧩 Версия: <b>{VERSION}</b> · PID <code>{os.getpid()}</code>\n"
+        f"🧩 Версия: <b>{VERSION}</b> · инстанс <code>{INSTANCE_ID}</code>\n"
+        f"🖥 PID <code>{os.getpid()}</code> · запущен "
+        f"{int(time.time() - STARTED_AT)} с назад\n"
+        f"💾 Сессия: <code>{html.escape(storage)}</code> · запись: {save_state}\n"
         f"👥 Знаю пользователей: <b>{len(USERS)}</b>\n"
-        f"📥 В текущем поиске: <b>{len(session.items)}</b> NFT",
+        f"📥 NFT: в поиске <b>{len(session.items)}</b> · "
+        f"в выдаче <b>{len(session.results)}</b> · "
+        f"страница <b>{session.page + 1}</b>",
         parse_mode="HTML",
     )
 
@@ -884,8 +979,8 @@ async def on_done(callback: CallbackQuery) -> None:
 @router.callback_query(F.data.startswith("pg:"))
 async def on_page(callback: CallbackQuery) -> None:
     session = await get_session(callback.from_user.id)
-    if not session.results:
-        await callback.answer("Список устарел, нажми «Готово» заново.", show_alert=True)
+    if not session.results and not recover_results(session):
+        await callback.answer(stale_list_text(session), show_alert=True)
         return
 
     _, current_page, pages = page_slice(session.results, session.page, PER_PAGE)
@@ -907,8 +1002,8 @@ async def on_page(callback: CallbackQuery) -> None:
 @router.callback_query(F.data == "all")
 async def on_all(callback: CallbackQuery) -> None:
     session = await get_session(callback.from_user.id)
-    if not session.results:
-        await callback.answer("Список устарел, нажми «Готово» заново.", show_alert=True)
+    if not session.results and not recover_results(session):
+        await callback.answer(stale_list_text(session), show_alert=True)
         return
 
     lines = [html.escape(item.display) for item in session.results]
