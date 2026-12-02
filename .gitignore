@@ -6,3 +6,6 @@ data/*.tmp
 data/.sync_state
 data/message.txt
 data/messages.json
+data/sessions.json
+data/users.json
+data/*.tmp

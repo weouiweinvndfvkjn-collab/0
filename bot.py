@@ -11,12 +11,11 @@ import logging
 import math
 import os
 import re
-from dataclasses import dataclass, field
 from pathlib import Path
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BotCommand,
@@ -31,7 +30,12 @@ from blacklist import Blacklist, normalize_username
 from github_sync import GithubSync
 from links import MAX_MESSAGE_LEN, build_chat_url
 from messages import MessageStore
-from nft_parser import NftItem, collect_owners, filter_items, parse_items
+from nft_parser import collect_owners, filter_items, parse_items
+from paging import next_page, page_slice
+from pipeline import unseen_items
+from sessions import SessionStore, UserSession
+from transfer import merge_results, split_results
+from users import UserDirectory
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env", encoding="utf-8")
@@ -51,6 +55,12 @@ if not BLACKLIST_PATH.is_absolute():
 MESSAGE_PATH = BASE_DIR / "data" / "messages.json"
 MESSAGES = MessageStore(MESSAGE_PATH)
 
+SESSION_PATH = BASE_DIR / "data" / "sessions.json"
+SESSIONS_STORE = SessionStore(SESSION_PATH)
+
+USERS_PATH = BASE_DIR / "data" / "users.json"
+USERS = UserDirectory(USERS_PATH)
+
 # --- GitHub: зеркало чёрного списка ---
 GITHUB_REPO = os.getenv("GITHUB_REPO", "").strip()
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
@@ -63,7 +73,7 @@ except ValueError:
 
 PER_PAGE = 10          # строк на одной странице выдачи
 CHUNK_LIMIT = 3500     # запас под лимит Telegram в 4096 символов
-VERSION = "2.0"        # показывается в /stats — так видно, что запущена новая версия
+VERSION = "2.1"        # показывается в /stats — так видно, что запущена новая версия
 
 logging.basicConfig(
     level=logging.INFO,
@@ -85,31 +95,37 @@ sync = GithubSync(
     logger=logger,
 )
 router = Router()
-SESSIONS: dict[int, "UserSession"] = {}
+SESSIONS: dict[int, UserSession] = {}
 
 
-@dataclass
-class UserSession:
-    """Накопленные страницы одного пользователя."""
+async def get_session(user_id: int, refresh: bool = True) -> UserSession:
+    """Берёт сессию из памяти, подтягивая актуальные данные с диска.
 
-    user_id: int = 0
-    items: dict[str, NftItem] = field(default_factory=dict)
-    pages: int = 0
-    duplicates: int = 0
-    results: list[NftItem] = field(default_factory=list)
-    stats: object | None = None
-    page: int = 0
-    new_added: int = 0
-    push_failed: bool = False
-    status_message: Message | None = None
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-
-
-def get_session(user_id: int) -> UserSession:
+    Диск — источник правды: так переживаем перезапуск и подхватываем
+    страницу, если обновление обработал другой процесс.
+    """
     session = SESSIONS.get(user_id)
     if session is None:
         session = SESSIONS[user_id] = UserSession(user_id=user_id)
+
+    if refresh:
+        stored = await SESSIONS_STORE.load(user_id)
+        if stored is not None:
+            session.items = stored.items
+            session.pages = stored.pages
+            session.duplicates = stored.duplicates
+            session.results = stored.results
+            session.stats = stored.stats
+            session.page = stored.page
+            session.new_added = stored.new_added
+            session.push_failed = stored.push_failed
+            session.results_chat_id = stored.results_chat_id
+            session.results_message_id = stored.results_message_id
     return session
+
+
+async def save_session(session: UserSession) -> None:
+    await SESSIONS_STORE.save(session)
 
 
 # --------------------------------------------------------------------------- #
@@ -128,6 +144,22 @@ class AccessMiddleware(BaseMiddleware):
                 elif isinstance(event, CallbackQuery):
                     await event.answer("⛔️ Нет доступа.", show_alert=True)
                 return None
+        return await handler(event, data)
+
+
+class DirectoryMiddleware(BaseMiddleware):
+    """Запоминает username → id, чтобы /transfer мог найти получателя."""
+
+    def __init__(self, directory: UserDirectory) -> None:
+        self.directory = directory
+
+    async def __call__(self, handler, event, data):
+        user = data.get("event_from_user")
+        if user is not None and getattr(user, "username", None):
+            if self.directory.remember(
+                user.id, user.username, getattr(user, "full_name", "") or ""
+            ):
+                await self.directory.save()
         return await handler(event, data)
 
 
@@ -152,6 +184,8 @@ START_TEXT = (
     "Команды:\n"
     "/msg текст — задать сообщение для кнопок «✉️ @user» (у каждого своё)\n"
     "/msg — показать текущее сообщение, /msg сброс — очистить\n"
+    "/transfer @user — передать оставшиеся страницы другому аккаунту\n"
+    " (он должен хотя бы раз нажать /start)\n"
     "/add @user1 @user2 — добавить в чёрный список\n"
     "/del @user — убрать из чёрного списка\n"
     "/check @user — проверить, есть ли в ЧС\n"
@@ -190,9 +224,7 @@ def status_view(session: UserSession) -> tuple[str, InlineKeyboardMarkup]:
 
 def results_view(session: UserSession) -> tuple[str, InlineKeyboardMarkup]:
     total = len(session.results)
-    pages = max(1, math.ceil(total / PER_PAGE))
-    session.page = max(0, min(session.page, pages - 1))
-    chunk = session.results[session.page * PER_PAGE : (session.page + 1) * PER_PAGE]
+    chunk, session.page, pages = page_slice(session.results, session.page, PER_PAGE)
 
     stats = session.stats
     lines = [
@@ -264,26 +296,71 @@ def empty_results_view(session: UserSession) -> tuple[str, InlineKeyboardMarkup]
     return text, keyboard
 
 
-async def prepare_results(session: UserSession) -> tuple[str, InlineKeyboardMarkup]:
-    """Фильтрует, добавляет новых владельцев в ЧС и отдаёт первую страницу выдачи."""
-    session.results, session.stats = filter_items(list(session.items.values()), blacklist)
-    session.page = 0
-    session.new_added = 0
-    session.push_failed = False
+async def show_results_message(
+    bot: Bot,
+    session: UserSession,
+    text: str,
+    keyboard: InlineKeyboardMarkup,
+    fallback_chat_id: int,
+) -> None:
+    """Обновляет сообщение с выдачей, а если его уже нет — присылает новое."""
+    if session.results_chat_id and session.results_message_id:
+        try:
+            await bot.edit_message_text(
+                chat_id=session.results_chat_id,
+                message_id=session.results_message_id,
+                text=text,
+                reply_markup=keyboard,
+                parse_mode="HTML",
+            )
+            return
+        except TelegramBadRequest:
+            pass
 
-    owners = collect_owners(session.results)
-    if owners:
-        if sync.enabled:
-            async with sync.lock:
+    sent = await bot.send_message(
+        fallback_chat_id, text, reply_markup=keyboard, parse_mode="HTML"
+    )
+    session.results_chat_id = sent.chat.id
+    session.results_message_id = sent.message_id
+
+
+async def prepare_results(session: UserSession) -> tuple[str, InlineKeyboardMarkup]:
+    """Добавляет к выдаче только новые NFT и отдаёт страницу с ними.
+
+    Повторное «Готово» ничего не пересобирает: уже показанные владельцы
+    успели попасть в ЧС, и повторная фильтрация выкинула бы весь список.
+    Поэтому берём только предметы, которых ещё нет в `session.results`.
+    """
+    candidates = unseen_items(session.items, session.results)
+    new_results, new_stats = filter_items(candidates, blacklist)
+
+    if candidates:
+        session.stats = new_stats
+        session.new_added = 0
+        session.push_failed = False
+
+    if new_results:
+        first_new_index = len(session.results)
+        session.results.extend(new_results)
+        # Показываем страницу, с которой начинаются новые находки.
+        session.page = first_new_index // PER_PAGE
+
+        owners = collect_owners(new_results)
+        if owners:
+            if sync.enabled:
+                async with sync.lock:
+                    added, _ = await blacklist.add(owners)
+                    session.push_failed = not await sync.push()
+            else:
                 added, _ = await blacklist.add(owners)
-                session.push_failed = not await sync.push()
-        else:
-            added, _ = await blacklist.add(owners)
-        session.new_added = len(added)
+            session.new_added = len(added)
 
     if not session.results:
-        return empty_results_view(session)
-    return results_view(session)
+        text, keyboard = empty_results_view(session)
+    else:
+        text, keyboard = results_view(session)
+    await save_session(session)
+    return text, keyboard
 
 
 # --------------------------------------------------------------------------- #
@@ -363,13 +440,152 @@ async def cmd_msg(message: Message) -> None:
 
 @router.message(Command("done"))
 async def cmd_done(message: Message) -> None:
-    session = SESSIONS.get(message.from_user.id)
-    if session is None or not session.items:
+    session = await get_session(message.from_user.id)
+    if not session.items:
         await message.answer("Сначала отправь хотя бы одну страницу с NFT.")
         return
     session.status_message = None
     text, keyboard = await prepare_results(session)
-    await message.answer(text, reply_markup=keyboard, parse_mode="HTML")
+    sent = await message.answer(text, reply_markup=keyboard, parse_mode="HTML")
+    session.results_chat_id = sent.chat.id
+    session.results_message_id = sent.message_id
+    await save_session(session)
+
+
+@router.message(Command("transfer"))
+async def cmd_transfer(message: Message) -> None:
+    """Передаёт текущую и все следующие страницы другому аккаунту."""
+    sender_id = message.from_user.id
+    parts = (message.text or "").split(maxsplit=1)
+    raw = parts[1].strip() if len(parts) > 1 else ""
+    username = normalize_username(raw)
+
+    if not raw or (not username and not raw.isdigit()):
+        await message.answer(
+            "Используй: <code>/transfer @username</code>\n"
+            "Передам текущую страницу и все следующие. "
+            "Получатель должен хотя бы раз нажать /start.",
+            parse_mode="HTML",
+        )
+        return
+
+    session = await get_session(sender_id)
+    if not session.results:
+        await message.answer(
+            "Сначала получи список: отправь страницы и нажми «✅ Готово» "
+            "(или /done)."
+        )
+        return
+
+    if raw.isdigit():
+        target_id = int(raw)
+        target_name = USERS.username(target_id) or str(target_id)
+    else:
+        found = USERS.find(username or raw)
+        if found is None:
+            await message.answer(
+                f"Не знаю, кто такой @{html.escape(username or raw)}.\n"
+                "Попроси его один раз открыть бота и нажать /start — "
+                "после этого смогу передать ему список.",
+                parse_mode="HTML",
+            )
+            return
+        target_id, target_name = found
+
+    if target_id == sender_id:
+        await message.answer("Это твой же аккаунт — передавать некому.")
+        return
+    if ADMIN_IDS and target_id not in ADMIN_IDS:
+        await message.answer(
+            "Получатель не входит в ADMIN_IDS, поэтому пользоваться ботом "
+            "он всё равно не сможет."
+        )
+        return
+
+    kept, remaining = split_results(
+        session.results,
+        page_slice(session.results, session.page, PER_PAGE)[1],
+        PER_PAGE,
+    )
+    if not remaining:
+        await message.answer("На этой странице уже нет NFT для передачи.")
+        return
+
+    recipient = await get_session(target_id)
+    old_results = list(recipient.results)
+    old_page = recipient.page
+    merged, added, first_index = merge_results(old_results, remaining)
+    if not added:
+        await message.answer(
+            f"У @{html.escape(target_name)} уже есть все эти NFT."
+        )
+        return
+
+    recipient.results = merged
+    recipient.page = first_index // PER_PAGE
+    if not old_results:
+        recipient.stats = None
+        recipient.new_added = 0
+        recipient.push_failed = False
+
+    recipient_text, recipient_keyboard = results_view(recipient)
+    try:
+        sent = await message.bot.send_message(
+            target_id,
+            recipient_text,
+            reply_markup=recipient_keyboard,
+            parse_mode="HTML",
+        )
+    except TelegramForbiddenError:
+        recipient.results = old_results
+        recipient.page = old_page
+        await message.answer(
+            f"Не смог написать @{html.escape(target_name)}: "
+            "он ещё не запускал бота.\n"
+            "Попроси его нажать /start и повтори /transfer."
+        )
+        return
+    except TelegramBadRequest as exc:
+        recipient.results = old_results
+        recipient.page = old_page
+        logger.warning("Не удалось передать список: %s", exc)
+        await message.answer("Не получилось отправить список получателю. Попробуй ещё раз.")
+        return
+
+    recipient.results_chat_id = sent.chat.id
+    recipient.results_message_id = sent.message_id
+    await save_session(recipient)
+
+    total = len(session.results)
+    first_page = (total - len(remaining)) // PER_PAGE + 1
+    last_page = (total - 1) // PER_PAGE + 1
+
+    session.results = kept
+    if session.results:
+        sender_text, sender_keyboard = results_view(session)
+    else:
+        session.page = 0
+        sender_text = "✅ Все NFT переданы. Кидай новые страницы или начни заново."
+        sender_keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🆕 Новый поиск", callback_data="reset")]
+            ]
+        )
+    await save_session(session)
+    await show_results_message(
+        message.bot, session, sender_text, sender_keyboard, message.chat.id
+    )
+
+    left_pages = math.ceil(len(session.results) / PER_PAGE) if session.results else 0
+    left_text = f"У тебя осталось: <b>{len(session.results)}</b> NFT"
+    if left_pages:
+        left_text += f" ({left_pages} стр.)"
+    await message.answer(
+        f"📤 Передал @{html.escape(target_name)}: <b>{len(added)}</b> NFT "
+        f"(страницы <b>{first_page}–{last_page}</b>).\n"
+        f"{left_text}.",
+        parse_mode="HTML",
+    )
 
 
 def _arg_names(message: Message) -> list[str]:
@@ -545,13 +761,14 @@ async def cmd_pull(message: Message) -> None:
 
 @router.message(Command("stats"))
 async def cmd_stats(message: Message) -> None:
-    session = SESSIONS.get(message.from_user.id)
+    session = await get_session(message.from_user.id)
     await message.answer(
         f"🚫 ЧС: <b>{len(blacklist)}</b>\n"
         f"📄 Файл: <code>{html.escape(str(BLACKLIST_PATH))}</code>\n"
         f"☁️ GitHub: <code>{html.escape(sync.status())}</code>\n"
-        f"🧩 Версия: <b>{VERSION}</b>\n"
-        f"📥 В текущем поиске: <b>{len(session.items) if session else 0}</b> NFT",
+        f"🧩 Версия: <b>{VERSION}</b> · PID <code>{os.getpid()}</code>\n"
+        f"👥 Знаю пользователей: <b>{len(USERS)}</b>\n"
+        f"📥 В текущем поиске: <b>{len(session.items)}</b> NFT",
         parse_mode="HTML",
     )
 
@@ -586,15 +803,11 @@ async def on_text(message: Message) -> None:
         )
         return
 
-    session = get_session(message.from_user.id)
+    session = await get_session(message.from_user.id)
     async with session.lock:
-        if session.results:
-            # Начался новый набор — старую выдачу не трогаем, но счётчики обнуляем.
-            session.results = []
-            session.stats = None
-            session.page = 0
-            session.status_message = None
-
+        # Старую готовую выдачу не сбрасываем: пока не нажато «Готово»,
+        # по ней можно листать страницы. Следующее «Готово» пересоберёт её
+        # из всех накопленных предметов.
         for item in items:
             existing = session.items.get(item.key)
             if existing is None:
@@ -607,6 +820,8 @@ async def on_text(message: Message) -> None:
             if not existing.owner and item.owner:
                 existing.owner = item.owner
         session.pages += 1
+
+    await save_session(session)
 
     text, keyboard = status_view(session)
     if session.status_message is not None:
@@ -628,8 +843,8 @@ async def on_text(message: Message) -> None:
 
 @router.callback_query(F.data == "done")
 async def on_done(callback: CallbackQuery) -> None:
-    session = SESSIONS.get(callback.from_user.id)
-    if session is None or not session.items:
+    session = await get_session(callback.from_user.id)
+    if not session.items:
         await callback.answer("Сначала отправь страницы с NFT.", show_alert=True)
         return
 
@@ -637,24 +852,37 @@ async def on_done(callback: CallbackQuery) -> None:
     session.status_message = None
     try:
         await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
-    except TelegramBadRequest:
-        await callback.message.answer(text, reply_markup=keyboard, parse_mode="HTML")
+        results_message = callback.message
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc).casefold():
+            # Повторное «Готово» с тем же списком — это не ошибка.
+            results_message = callback.message
+        else:
+            results_message = await callback.message.answer(
+                text, reply_markup=keyboard, parse_mode="HTML"
+            )
+    session.results_chat_id = results_message.chat.id
+    session.results_message_id = results_message.message_id
+    await save_session(session)
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("pg:"))
 async def on_page(callback: CallbackQuery) -> None:
-    session = SESSIONS.get(callback.from_user.id)
-    if session is None or not session.results:
+    session = await get_session(callback.from_user.id)
+    if not session.results:
         await callback.answer("Список устарел, нажми «Готово» заново.", show_alert=True)
         return
 
-    if callback.data.endswith(":next"):
-        session.page += 1
-    else:
-        session.page -= 1
+    _, current_page, pages = page_slice(session.results, session.page, PER_PAGE)
+    delta = 1 if callback.data.endswith(":next") else -1
+    session.page = next_page(current_page, delta, pages)
 
     text, keyboard = results_view(session)
+    session.results_chat_id = callback.message.chat.id
+    session.results_message_id = callback.message.message_id
+    await save_session(session)
+
     try:
         await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
     except TelegramBadRequest:
@@ -664,8 +892,8 @@ async def on_page(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data == "all")
 async def on_all(callback: CallbackQuery) -> None:
-    session = SESSIONS.get(callback.from_user.id)
-    if session is None or not session.results:
+    session = await get_session(callback.from_user.id)
+    if not session.results:
         await callback.answer("Список устарел, нажми «Готово» заново.", show_alert=True)
         return
 
@@ -692,10 +920,8 @@ async def on_all(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data == "reset")
 async def on_reset(callback: CallbackQuery) -> None:
-    session = SESSIONS.pop(callback.from_user.id, None)
-    if session is not None:
-        session.items.clear()
-        session.results.clear()
+    SESSIONS.pop(callback.from_user.id, None)
+    await SESSIONS_STORE.delete(callback.from_user.id)
     try:
         await callback.message.edit_text(
             "🗑 Сброшено. Кидай новые страницы.", reply_markup=None
@@ -730,6 +956,8 @@ async def main() -> None:
         logger.info("GitHub: %s", sync.status())
         await sync.initial_sync()
 
+    router.message.outer_middleware(DirectoryMiddleware(USERS))
+    router.callback_query.outer_middleware(DirectoryMiddleware(USERS))
     router.message.outer_middleware(AccessMiddleware())
     router.callback_query.outer_middleware(AccessMiddleware())
 
@@ -745,6 +973,7 @@ async def main() -> None:
             [
                 BotCommand(command="start", description="Инструкция"),
                 BotCommand(command="msg", description="Текст для кнопок-ссылок"),
+                BotCommand(command="transfer", description="Передать оставшиеся страницы"),
                 BotCommand(command="add", description="Добавить в ЧС"),
                 BotCommand(command="del", description="Убрать из ЧС"),
                 BotCommand(command="check", description="Проверить ЧС"),
@@ -759,7 +988,11 @@ async def main() -> None:
         if sync.enabled and SYNC_PULL_SECONDS > 0:
             sync_task = asyncio.create_task(sync.poll_loop(SYNC_PULL_SECONDS))
         await dispatcher.start_polling(
-            bot, allowed_updates=dispatcher.resolve_used_update_types()
+            bot,
+            allowed_updates=dispatcher.resolve_used_update_types(),
+            # Обрабатываем обновления по одному: два быстрых клика по ◀️ ▶️
+            # не должны гонять session.page туда-сюда и терять страницы.
+            handle_as_tasks=False,
         )
     finally:
         if sync_task is not None:
