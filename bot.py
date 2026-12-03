@@ -31,7 +31,7 @@ from dotenv import load_dotenv
 from blacklist import Blacklist, normalize_username
 from github_sync import GithubSync
 from links import MAX_MESSAGE_LEN, build_chat_url
-from messages import MessageStore
+from messages import MessageStore, resolve_button_text
 from nft_parser import collect_owners, filter_items, parse_items
 from paging import next_page, page_slice
 from pipeline import recover_results as recover_session_results, unseen_items
@@ -75,12 +75,13 @@ except ValueError:
 
 PER_PAGE = 10          # строк на одной странице выдачи
 CHUNK_LIMIT = 3500     # запас под лимит Telegram в 4096 символов
-VERSION = "2.2"        # показывается в /stats — так видно, что запущена новая версия
+VERSION = "2.3"        # показывается в /stats — так видно, что запущена новая версия
 # Уникальный номер запущенного процесса. Если в /stats он меняется между
 # сообщениями — значит, с одним BOT_TOKEN работают два бота и мешают друг другу.
 INSTANCE_ID = uuid.uuid4().hex[:6]
 STARTED_AT = time.time()
 LAST_SAVE_ERROR = ""
+CONFLICTS = 0
 
 logging.basicConfig(
     level=logging.INFO,
@@ -90,6 +91,22 @@ logging.basicConfig(
 # это быстро раздувает лог контейнера.
 logging.getLogger("aiogram.event").setLevel(logging.WARNING)
 logger = logging.getLogger("nft-filter-bot")
+
+
+class _ConflictCounter(logging.Handler):
+    """Считает конфликты getUpdates: значит, с токеном работает второй бот."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        global CONFLICTS
+        try:
+            text = record.getMessage().casefold()
+        except Exception:
+            return
+        if "conflict" in text and "getupdates" in text:
+            CONFLICTS += 1
+
+
+logging.getLogger("aiogram").addHandler(_ConflictCounter(level=logging.WARNING))
 
 blacklist = Blacklist(BLACKLIST_PATH)
 sync = GithubSync(
@@ -179,6 +196,8 @@ def stale_list_text(session: UserSession) -> str:
     )
     if LAST_SAVE_ERROR:
         detail += f"\n⚠️ Запись сессии: {LAST_SAVE_ERROR[:80]}"
+    if CONFLICTS:
+        detail += f"\n⛔️ Конфликты: {CONFLICTS} — второй бот с тем же токеном."
     return "Список устарел, нажми «Готово» заново.\n" + detail
 
 
@@ -268,6 +287,9 @@ def status_view(session: UserSession) -> tuple[str, InlineKeyboardMarkup]:
     if session.duplicates:
         text += f"\n🔁 повторов: <b>{session.duplicates}</b>"
     text += "\n\nКидай ещё страницы или жми «✅ Готово»."
+    # Маленькая подпись: по ней видно, какой процесс ответил. Если инстанс
+    # меняется от сообщения к сообщению — работают два бота с одним токеном.
+    text += f"\n<i>v{VERSION} · инстанс {INSTANCE_ID}</i>"
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -304,11 +326,15 @@ def results_view(session: UserSession) -> tuple[str, InlineKeyboardMarkup]:
     lines.extend(html.escape(item.display) for item in chunk)
 
     rows: list[list[InlineKeyboardButton]] = []
-    default_message = MESSAGES.get(session.user_id)
+    # Текущее /msg смотрящего важнее персональных текстов из /transfer:
+    # иначе на одной странице кнопки с текстом, а на другой без.
+    viewer_message = MESSAGES.get(session.user_id)
     for item in chunk:
         if not item.owner:
             continue
-        message_text = session.message_overrides.get(item.key, default_message)
+        message_text = resolve_button_text(
+            viewer_message, session.message_overrides, item.key
+        )
         label = f"✉️ @{item.owner}" if message_text else f"👤 @{item.owner}"
         rows.append(
             [
@@ -380,6 +406,23 @@ async def show_results_message(
     )
     session.results_chat_id = sent.chat.id
     session.results_message_id = sent.message_id
+
+
+async def refresh_results_message(bot: Bot, session: UserSession) -> None:
+    """Обновляет уже показанную выдачу (например, после смены `/msg`)."""
+    if not session.results or not session.results_chat_id or not session.results_message_id:
+        return
+    text, keyboard = results_view(session)
+    try:
+        await bot.edit_message_text(
+            chat_id=session.results_chat_id,
+            message_id=session.results_message_id,
+            text=text,
+            reply_markup=keyboard,
+            parse_mode="HTML",
+        )
+    except TelegramBadRequest:
+        pass
 
 
 async def prepare_results(session: UserSession) -> tuple[str, InlineKeyboardMarkup]:
@@ -467,6 +510,7 @@ async def cmd_msg(message: Message) -> None:
     if raw.casefold() in {"сброс", "reset", "clear", "удалить", "-"}:
         MESSAGES.clear(user_id)
         await MESSAGES.save()
+        await refresh_results_message(message.bot, await get_session(user_id))
         await message.answer(
             "🗑 Твоё сообщение очищено. Кнопки будут просто открывать чат владельца."
         )
@@ -492,6 +536,7 @@ async def cmd_msg(message: Message) -> None:
 
     MESSAGES.set(user_id, raw)
     await MESSAGES.save()
+    await refresh_results_message(message.bot, await get_session(user_id))
     await message.answer(
         f"✅ Твоё сообщение сохранено (<b>{len(raw)}</b> символов).\n"
         "Оно подставится только в твои кнопки «✉️ @user», "
@@ -863,6 +908,12 @@ async def cmd_stats(message: Message) -> None:
     save_state = "✅ ok"
     if LAST_SAVE_ERROR:
         save_state = f"⚠️ {html.escape(LAST_SAVE_ERROR[:120])}"
+    conflict_line = ""
+    if CONFLICTS:
+        conflict_line = (
+            f"\n⛔️ Конфликты поллинга: <b>{CONFLICTS}</b> — "
+            "с этим токеном работает второй бот!"
+        )
     await message.answer(
         f"🚫 ЧС: <b>{len(blacklist)}</b>\n"
         f"📄 Файл: <code>{html.escape(str(BLACKLIST_PATH))}</code>\n"
@@ -874,7 +925,8 @@ async def cmd_stats(message: Message) -> None:
         f"👥 Знаю пользователей: <b>{len(USERS)}</b>\n"
         f"📥 NFT: в поиске <b>{len(session.items)}</b> · "
         f"в выдаче <b>{len(session.results)}</b> · "
-        f"страница <b>{session.page + 1}</b>",
+        f"страница <b>{session.page + 1}</b>"
+        f"{conflict_line}",
         parse_mode="HTML",
     )
 
@@ -929,15 +981,9 @@ async def on_text(message: Message) -> None:
 
     await save_session(session)
 
+    # После каждого принятого текста — отдельное новое сообщение со счётчиком,
+    # чтобы было видно, сколько страниц уже принято.
     text, keyboard = status_view(session)
-    if session.status_message is not None:
-        try:
-            await session.status_message.edit_text(
-                text, reply_markup=keyboard, parse_mode="HTML"
-            )
-            return
-        except TelegramBadRequest:
-            session.status_message = None
     session.status_message = await message.answer(
         text, reply_markup=keyboard, parse_mode="HTML"
     )

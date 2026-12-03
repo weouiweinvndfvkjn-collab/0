@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from messages import MessageStore
+from messages import MessageStore, resolve_button_text
 
 
 class MessageStoreTest(unittest.IsolatedAsyncioTestCase):
@@ -69,6 +69,59 @@ class MessageStoreTest(unittest.IsolatedAsyncioTestCase):
         self.path.write_text("{не json", encoding="utf-8")
         store = MessageStore(self.path)
         self.assertEqual(store.get(111), "")
+
+
+class MessageCrossProcessTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "messages.json"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    async def test_other_process_sees_new_message(self):
+        first = MessageStore(self.path)
+        second = MessageStore(self.path)
+        self.assertEqual(second.get(111), "")
+
+        first.set(111, "Привет")
+        await first.save()
+
+        # Второй процесс не перезапускался, но обязан увидеть текст.
+        self.assertEqual(second.get(111), "Привет")
+
+    async def test_save_keeps_message_written_by_other_process(self):
+        first = MessageStore(self.path)
+        second = MessageStore(self.path)
+        first.set(111, "Первый")
+        await first.save()
+        second.set(222, "Второй")
+        await second.save()
+
+        third = MessageStore(self.path)
+        self.assertEqual(third.get(111), "Первый")
+        self.assertEqual(third.get(222), "Второй")
+
+    async def test_saved_mtime_is_not_triggering_constant_reload(self):
+        store = MessageStore(self.path)
+        store.set(111, "Текст")
+        await store.save()
+        self.assertEqual(store.get(111), "Текст")
+        self.assertEqual(store.get(111), "Текст")
+
+
+class ResolveButtonTextTest(unittest.TestCase):
+    def test_viewer_message_wins_over_transfer_override(self):
+        # Иначе после /transfer часть страниц с текстом, часть без.
+        text = resolve_button_text("Моё", {"https://t.me/nft/X-1": "Чужое"}, "https://t.me/nft/X-1")
+        self.assertEqual(text, "Моё")
+
+    def test_transfer_text_used_when_viewer_has_none(self):
+        text = resolve_button_text("", {"https://t.me/nft/X-1": "Чужое"}, "https://t.me/nft/X-1")
+        self.assertEqual(text, "Чужое")
+
+    def test_empty_when_nothing_set(self):
+        self.assertEqual(resolve_button_text("", {}, "https://t.me/nft/X-1"), "")
 
 
 if __name__ == "__main__":
