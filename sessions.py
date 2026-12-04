@@ -40,6 +40,10 @@ class UserSession:
     # восстановить потерянную выдачу: при повторной фильтрации эти ники уже
     # лежат в ЧС и без исключения выкинули бы весь список.
     added_owners: set[str] = field(default_factory=set)
+    # Сколько владельцев проверено через user-сессию и сколько скрыто после
+    # проверки по NFT-подаркам/рейтингу.
+    enrich_checked: int = 0
+    enrich_hidden: int = 0
     # Время последнего сохранения. Защищает от того, чтобы устаревшая копия
     # с диска затёрла более свежую сессию в памяти (например, если запись
     # на диск не удалась из-за переполнения).
@@ -103,6 +107,8 @@ def _session_to_record(session: UserSession) -> dict[str, Any]:
             str(key): str(value) for key, value in session.message_overrides.items()
         },
         "added_owners": sorted(session.added_owners),
+        "enrich_checked": int(session.enrich_checked),
+        "enrich_hidden": int(session.enrich_hidden),
         "updated_at": float(session.updated_at),
         "results_chat_id": session.results_chat_id,
         "results_message_id": session.results_message_id,
@@ -153,6 +159,8 @@ def _session_from_record(user_id: int, record: dict[str, Any]) -> UserSession:
         push_failed=bool(record.get("push_failed", False)),
         message_overrides=overrides,
         added_owners=added_owners,
+        enrich_checked=int(record.get("enrich_checked", 0) or 0),
+        enrich_hidden=int(record.get("enrich_hidden", 0) or 0),
         updated_at=float(record.get("updated_at", 0.0) or 0.0),
         results_chat_id=int(chat_id) if isinstance(chat_id, int) else None,
         results_message_id=int(message_id) if isinstance(message_id, int) else None,

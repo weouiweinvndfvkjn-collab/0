@@ -29,12 +29,14 @@ from aiogram.types import (
 from dotenv import load_dotenv
 
 from blacklist import Blacklist, normalize_username
+from enrich import Enricher, filter_results
 from github_sync import GithubSync
 from links import MAX_MESSAGE_LEN, build_chat_url
 from messages import MessageStore, resolve_button_text
 from nft_parser import collect_owners, filter_items, parse_items
 from paging import next_page, page_slice
 from pipeline import recover_results as recover_session_results, unseen_items
+from profiles import ProfileStore, format_profile
 from sessions import SessionStore, UserSession, stored_is_newer
 from transfer import merge_results, split_results, transfer_texts
 from users import UserDirectory
@@ -63,6 +65,45 @@ SESSIONS_STORE = SessionStore(SESSION_PATH)
 USERS_PATH = BASE_DIR / "data" / "users.json"
 USERS = UserDirectory(USERS_PATH)
 
+PROFILE_PATH = BASE_DIR / "data" / "profiles.json"
+PROFILES = ProfileStore(PROFILE_PATH)
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+# --- Проверка владельцев через user-сессию Telegram (Telethon) ---
+TG_API_ID = _env_int("TG_API_ID", 0)
+TG_API_HASH = os.getenv("TG_API_HASH", "").strip()
+TG_SESSION = os.getenv("TG_SESSION", "").strip()
+ENRICH_ENABLED = os.getenv("ENRICH_ENABLED", "1").strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
+}
+ENRICH_TTL_HOURS = _env_float("ENRICH_TTL_HOURS", 24.0)
+ENRICH_ERROR_TTL_MIN = _env_float("ENRICH_ERROR_TTL_MIN", 10.0)
+ENRICH_DELAY = _env_float("ENRICH_DELAY", 1.5)
+ENRICH_MAX_NFT_GIFTS = _env_int("ENRICH_MAX_NFT_GIFTS", 3)
+ENRICH_MAX_LEVEL = _env_int("ENRICH_MAX_LEVEL", 2)
+
+ENRICHER: Enricher | None = None
+ENRICH_STATUS = "выкл"
+ENRICH_TASKS: dict[int, asyncio.Task] = {}
+ENRICH_GENERATION: dict[int, int] = {}
+
 # --- GitHub: зеркало чёрного списка ---
 GITHUB_REPO = os.getenv("GITHUB_REPO", "").strip()
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
@@ -75,7 +116,7 @@ except ValueError:
 
 PER_PAGE = 10          # строк на одной странице выдачи
 CHUNK_LIMIT = 3500     # запас под лимит Telegram в 4096 символов
-VERSION = "2.3"        # показывается в /stats — так видно, что запущена новая версия
+VERSION = "2.4"        # показывается в /stats — так видно, что запущена новая версия
 # Уникальный номер запущенного процесса. Если в /stats он меняется между
 # сообщениями — значит, с одним BOT_TOKEN работают два бота и мешают друг другу.
 INSTANCE_ID = uuid.uuid4().hex[:6]
@@ -146,6 +187,8 @@ async def get_session(user_id: int, refresh: bool = True) -> UserSession:
             session.push_failed = stored.push_failed
             session.message_overrides = stored.message_overrides
             session.added_owners = stored.added_owners
+            session.enrich_checked = stored.enrich_checked
+            session.enrich_hidden = stored.enrich_hidden
             session.updated_at = stored.updated_at
             session.results_chat_id = stored.results_chat_id
             session.results_message_id = stored.results_message_id
@@ -257,6 +300,9 @@ START_TEXT = (
     "попадает в чёрный список — в следующий раз он уже не появится.\n"
     "Один и тот же пользователь выводится одной строкой, даже если "
     "у него несколько NFT.\n\n"
+    "Если включена проверка профилей, после «Готово» появятся 🎁 NFT "
+    "и 🏅 рейтинг, а владельцы с >3 NFT-подарков или рейтингом выше "
+    "2 уровня будут скрыты.\n\n"
     "Команды:\n"
     "/msg текст — задать сообщение для кнопок «✉️ @user» (у каждого своё)\n"
     "/msg — показать текущее сообщение, /msg сброс — очистить\n"
@@ -320,10 +366,17 @@ def results_view(session: UserSession) -> tuple[str, InlineKeyboardMarkup]:
         )
     if session.new_added:
         lines.append(f"🆕 Добавлено в ЧС: <b>{session.new_added}</b>")
+    if session.enrich_checked:
+        lines.append(
+            f"🔎 Проверил профилей: <b>{session.enrich_checked}</b> · "
+            f"скрыто: <b>{session.enrich_hidden}</b>"
+        )
     if session.push_failed:
         lines.append("⚠️ GitHub не обновился, список сохранён локально")
     lines.append("")
-    lines.extend(html.escape(item.display) for item in chunk)
+    for item in chunk:
+        suffix = format_profile(PROFILES.get(item.owner)) if item.owner else ""
+        lines.append(html.escape(item.display + suffix))
 
     rows: list[list[InlineKeyboardButton]] = []
     # Текущее /msg смотрящего важнее персональных текстов из /transfer:
@@ -374,6 +427,8 @@ def empty_results_view(session: UserSession) -> tuple[str, InlineKeyboardMarkup]
                 getattr(stats, "no_owner", 0),
             )
         )
+    if session.enrich_hidden:
+        text += f"\n🔎 Скрыто после проверки профилей: <b>{session.enrich_hidden}</b>"
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text="🆕 Новый поиск", callback_data="reset")]]
     )
@@ -470,6 +525,145 @@ async def prepare_results(session: UserSession) -> tuple[str, InlineKeyboardMark
 
 
 # --------------------------------------------------------------------------- #
+#  Проверка владельцев через user-сессию
+# --------------------------------------------------------------------------- #
+
+def cancel_enrichment(user_id: int) -> None:
+    """Останавливает фоновую проверку профилей для пользователя."""
+    ENRICH_GENERATION[user_id] = ENRICH_GENERATION.get(user_id, 0) + 1
+    task = ENRICH_TASKS.pop(user_id, None)
+    if task is not None and not task.done():
+        task.cancel()
+
+
+def schedule_enrichment(bot: Bot, session: UserSession) -> None:
+    """Запускает проверку владельцев в фоне, не блокируя остальные кнопки."""
+    if ENRICHER is None or not ENRICHER.ready or not session.results:
+        return
+    owners = collect_owners(session.results)
+    if not owners:
+        return
+
+    cancel_enrichment(session.user_id)
+    generation = ENRICH_GENERATION[session.user_id]
+    task = asyncio.create_task(
+        _enrich_worker(bot, session.user_id, generation),
+        name=f"enrich-{session.user_id}",
+    )
+    ENRICH_TASKS[session.user_id] = task
+
+
+async def _enrich_worker(bot: Bot, user_id: int, generation: int) -> None:
+    if ENRICHER is None:
+        return
+    progress_message: Message | None = None
+    final_note = ""
+    try:
+        session = await get_session(user_id)
+        owners = collect_owners(session.results)
+        if not owners:
+            return
+
+        pending = ENRICHER.needs_fetch(owners) if ENRICHER is not None else 0
+        if pending:
+            progress_message = await bot.send_message(
+                user_id,
+                f"🔎 Проверяю владельцев: <b>0/{len(owners)}</b>\n"
+                "Смотрю только NFT-подарки и рейтинг.",
+                parse_mode="HTML",
+            )
+
+        last_edit = 0.0
+
+        async def on_progress(done: int, total: int, username: str) -> None:
+            nonlocal last_edit
+            if ENRICH_GENERATION.get(user_id) != generation:
+                raise asyncio.CancelledError
+            if progress_message is None:
+                return
+            now = time.monotonic()
+            if done < total and now - last_edit < 2.0:
+                return
+            last_edit = now
+            try:
+                await progress_message.edit_text(
+                    f"🔎 Проверяю владельцев: <b>{done}/{total}</b>\n"
+                    f"Последний: @{html.escape(username)}\n"
+                    "Смотрю только NFT-подарки и рейтинг.",
+                    parse_mode="HTML",
+                )
+            except TelegramBadRequest:
+                pass
+
+        profiles = await ENRICHER.fetch_many(owners, on_progress)  # type: ignore[union-attr]
+        if ENRICH_GENERATION.get(user_id) != generation:
+            return
+
+        session = await get_session(user_id)
+        before = len(session.results)
+        kept, stats = filter_results(
+            session.results,
+            profiles,
+            ENRICH_MAX_NFT_GIFTS,
+            ENRICH_MAX_LEVEL,
+        )
+        kept_keys = {item.key for item in kept}
+        # Скрытых владельцев убираем из «разрешённых»: если выдача потеряется,
+        # восстановление не должно возвращать их обратно из ЧС.
+        hidden_owners = {
+            item.owner.casefold()
+            for item in session.results
+            if item.owner and item.key not in kept_keys
+        }
+        session.added_owners.difference_update(hidden_owners)
+        session.results = kept
+        session.enrich_checked = len(owners)
+        session.enrich_hidden += before - len(kept)
+        pages = max(1, math.ceil(len(kept) / PER_PAGE))
+        session.page = min(session.page, pages - 1)
+        await save_session(session)
+
+        if kept:
+            text, keyboard = results_view(session)
+        else:
+            text, keyboard = empty_results_view(session)
+        await show_results_message(bot, session, text, keyboard, user_id)
+
+        final_note = (
+            f"✅ Проверил профилей: <b>{len(owners)}</b>\n"
+            f"Скрыто: 🎁 >{ENRICH_MAX_NFT_GIFTS} NFT — <b>{stats.hidden_nft}</b> · "
+            f"🏅 ур. >{ENRICH_MAX_LEVEL} — <b>{stats.hidden_rating}</b>"
+        )
+        if stats.unknown:
+            final_note += f"\n❔ Не удалось проверить: <b>{stats.unknown}</b>"
+        if ENRICHER is not None and ENRICHER.last_error:
+            final_note += (
+                "\n⚠️ Последняя ошибка: "
+                f"<code>{html.escape(ENRICHER.last_error[:160])}</code>"
+            )
+    except asyncio.CancelledError:
+        final_note = "⏹ Проверка профилей отменена."
+        return
+    except Exception as exc:  # noqa: BLE001 - не роняем бота из-за проверки
+        logger.exception("Проверка профилей сорвалась")
+        final_note = (
+            "⚠️ Проверка профилей не удалась: "
+            f"<code>{html.escape(str(exc)[:160])}</code>"
+        )
+    finally:
+        if ENRICH_TASKS.get(user_id) is asyncio.current_task():
+            ENRICH_TASKS.pop(user_id, None)
+        if progress_message is not None:
+            try:
+                await progress_message.edit_text(
+                    final_note or "🔎 Проверка профилей завершена.",
+                    parse_mode="HTML",
+                )
+            except TelegramBadRequest:
+                pass
+
+
+# --------------------------------------------------------------------------- #
 #  Команды
 # --------------------------------------------------------------------------- #
 
@@ -558,6 +752,7 @@ async def cmd_done(message: Message) -> None:
     session.results_chat_id = sent.chat.id
     session.results_message_id = sent.message_id
     await save_session(session)
+    schedule_enrichment(message.bot, session)
 
 
 @router.message(Command("transfer"))
@@ -688,6 +883,7 @@ async def cmd_transfer(message: Message) -> None:
     recipient.results_chat_id = sent.chat.id
     recipient.results_message_id = sent.message_id
     await save_session(recipient)
+    schedule_enrichment(message.bot, recipient)
 
     total = len(session.results)
     first_page = (total - len(remaining)) // PER_PAGE + 1
@@ -914,6 +1110,18 @@ async def cmd_stats(message: Message) -> None:
             f"\n⛔️ Конфликты поллинга: <b>{CONFLICTS}</b> — "
             "с этим токеном работает второй бот!"
         )
+    enrich_line = (
+        f"\n🔎 Профили: <code>{html.escape(ENRICH_STATUS)}</code> · "
+        f"кэш <b>{len(PROFILES)}</b>"
+    )
+    if ENRICHER is not None:
+        enrich_line += (
+            f" · 🎁 ≤{ENRICH_MAX_NFT_GIFTS} NFT · 🏅 ур. ≤{ENRICH_MAX_LEVEL}"
+        )
+        if ENRICHER.last_error:
+            enrich_line += (
+                f"\n⚠️ {html.escape(ENRICHER.last_error[:120])}"
+            )
     await message.answer(
         f"🚫 ЧС: <b>{len(blacklist)}</b>\n"
         f"📄 Файл: <code>{html.escape(str(BLACKLIST_PATH))}</code>\n"
@@ -926,6 +1134,7 @@ async def cmd_stats(message: Message) -> None:
         f"📥 NFT: в поиске <b>{len(session.items)}</b> · "
         f"в выдаче <b>{len(session.results)}</b> · "
         f"страница <b>{session.page + 1}</b>"
+        f"{enrich_line}"
         f"{conflict_line}",
         parse_mode="HTML",
     )
@@ -1016,6 +1225,7 @@ async def on_done(callback: CallbackQuery) -> None:
     session.results_chat_id = results_message.chat.id
     session.results_message_id = results_message.message_id
     await save_session(session)
+    schedule_enrichment(callback.bot, session)
     await callback.answer()
 
 
@@ -1049,7 +1259,13 @@ async def on_all(callback: CallbackQuery) -> None:
         await callback.answer(stale_list_text(session), show_alert=True)
         return
 
-    lines = [html.escape(item.display) for item in session.results]
+    lines = [
+        html.escape(
+            item.display
+            + (format_profile(PROFILES.get(item.owner)) if item.owner else "")
+        )
+        for item in session.results
+    ]
     chunks: list[str] = []
     current = ""
     for line in lines:
@@ -1072,6 +1288,7 @@ async def on_all(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data == "reset")
 async def on_reset(callback: CallbackQuery) -> None:
+    cancel_enrichment(callback.from_user.id)
     SESSIONS.pop(callback.from_user.id, None)
     try:
         await SESSIONS_STORE.delete(callback.from_user.id)
@@ -1096,6 +1313,8 @@ async def on_noop(callback: CallbackQuery) -> None:
 # --------------------------------------------------------------------------- #
 
 async def main() -> None:
+    global ENRICHER, ENRICH_STATUS
+
     if not BOT_TOKEN:
         raise SystemExit(
             "Не задан BOT_TOKEN.\n"
@@ -1107,6 +1326,35 @@ async def main() -> None:
     count = blacklist.load()
     logger.info("Чёрный список: %s (%d записей)", BLACKLIST_PATH, count)
     logger.info("Версия парсера: %s", VERSION)
+
+    if ENRICH_ENABLED and TG_API_ID and TG_API_HASH and TG_SESSION:
+        try:
+            from tg_user import UserScanner
+
+            scanner = UserScanner(TG_API_ID, TG_API_HASH, TG_SESSION)
+            await scanner.connect()
+            ENRICHER = Enricher(
+                scanner,
+                PROFILES,
+                ttl_seconds=ENRICH_TTL_HOURS * 3600,
+                error_ttl_seconds=ENRICH_ERROR_TTL_MIN * 60,
+                delay=ENRICH_DELAY,
+                max_nft_gifts=ENRICH_MAX_NFT_GIFTS,
+                max_level=ENRICH_MAX_LEVEL,
+            )
+            ENRICH_STATUS = f"вкл · @{scanner.me_username}"
+            logger.info("Проверка профилей включена: @%s", scanner.me_username)
+        except Exception as exc:  # noqa: BLE001 - без проверки бот тоже работает
+            ENRICHER = None
+            ENRICH_STATUS = f"ошибка: {exc}"
+            logger.warning("Проверка профилей выключена: %s", exc)
+    else:
+        if not ENRICH_ENABLED:
+            ENRICH_STATUS = "выкл (ENRICH_ENABLED=0)"
+        else:
+            ENRICH_STATUS = "выкл (нет TG_API_ID/TG_API_HASH/TG_SESSION)"
+        logger.info("Проверка профилей выключена: %s", ENRICH_STATUS)
+
     if sync.enabled:
         logger.info("GitHub: %s", sync.status())
         await sync.initial_sync()
@@ -1150,6 +1398,12 @@ async def main() -> None:
             handle_as_tasks=False,
         )
     finally:
+        for task in list(ENRICH_TASKS.values()):
+            if not task.done():
+                task.cancel()
+        ENRICH_TASKS.clear()
+        if ENRICHER is not None:
+            await ENRICHER.close()
         if sync_task is not None:
             sync_task.cancel()
             try:

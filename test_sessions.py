@@ -40,6 +40,8 @@ class SessionStoreTest(unittest.IsolatedAsyncioTestCase):
             page=1,
             new_added=4,
             push_failed=True,
+            enrich_checked=5,
+            enrich_hidden=2,
             results_chat_id=555,
             results_message_id=777,
         )
@@ -65,6 +67,8 @@ class SessionStoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(loaded.page, 1)
         self.assertEqual(loaded.new_added, 4)
         self.assertTrue(loaded.push_failed)
+        self.assertEqual(loaded.enrich_checked, 5)
+        self.assertEqual(loaded.enrich_hidden, 2)
         self.assertEqual(loaded.results_chat_id, 555)
         self.assertEqual(loaded.results_message_id, 777)
         self.assertEqual([i.number for i in loaded.results], ["3", "4"])

@@ -8,4 +8,6 @@ data/message.txt
 data/messages.json
 data/sessions.json
 data/users.json
-data/*.tmp
+data/profiles.json
+*.session
+*.session-journal
